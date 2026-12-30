@@ -440,6 +440,7 @@ setup_host() {
       -e HOST="$BIND_HOST" \
       -e PORT="$WEBUI_PORT" \
       -e OLLAMA_BASE_URL=http://127.0.0.1:11434 \
+      -e 'DEFAULT_MODEL_METADATA={"capabilities":{"builtin_tools":false}}' \
       --name open-webui \
       --restart=always \
       ghcr.io/open-webui/open-webui:main
