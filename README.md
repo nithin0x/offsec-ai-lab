@@ -6,7 +6,7 @@ Bootstrap scripts for deploying an **Uncensored AI & Cybersecurity Lab** either 
 
 | Script | Target OS | Deployment Options |
 | --- | --- | --- |
-| [`build-lab.sh`](build-lab.sh) | Linux / macOS (AWS CLI) & Ubuntu 22.04/24.04 | Interactive menu + CLI flags for **Local Machine** (`--mode local`), **AWS EC2 Provisioning** (`--mode aws`), and **AWS On-Host** (`--mode aws-host`). |
+| [`build-lab.sh`](build-lab.sh) | Linux (Ubuntu/Debian/Fedora), macOS (AWS CLI) | Interactive menu + CLI flags for **Local Machine** (`--mode local`), **AWS EC2 Provisioning** (`--mode aws`), and **AWS On-Host** (`--mode aws-host`). |
 | [`build-lab.ps1`](build-lab.ps1) | Windows Server 2025 / Windows 11 | Interactive prompt + `-Mode Local` or `-Mode AWS` for local VMs vs AWS EC2 Windows hosts. |
 
 ## Cybersecurity Models (`build-lab.sh`)

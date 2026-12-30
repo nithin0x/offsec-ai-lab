@@ -363,7 +363,7 @@ setup_host() {
     local has_nvidia_gpu=false
     if command -v lspci >/dev/null 2>&1 && lspci | grep -qi nvidia; then
       has_nvidia_gpu=true
-    elif [[ "$target_mode" == "aws-host" ]]; then
+    elif [[ "$target_mode" == "aws-host" ]] && command -v apt-get >/dev/null 2>&1; then
       # On AWS GPU instances pciutils may not be preinstalled yet
       apt-get update -qq
       apt-get install -y -qq pciutils
@@ -373,12 +373,19 @@ setup_host() {
     fi
 
     if [[ "$has_nvidia_gpu" == true ]]; then
-      echo "[1/5] NVIDIA GPU detected. Installing NVIDIA driver..."
-      apt-get update -qq
-      apt-get install -y -qq ubuntu-drivers-common
-      ubuntu-drivers install
-      driver_installed_now=true
-      echo "  NVIDIA driver installed. Reboot required before nvidia-smi works."
+      if command -v apt-get >/dev/null 2>&1; then
+        echo "[1/5] NVIDIA GPU detected. Installing NVIDIA driver (Ubuntu/Debian)..."
+        apt-get update -qq
+        apt-get install -y -qq ubuntu-drivers-common
+        ubuntu-drivers install
+        driver_installed_now=true
+        echo "  NVIDIA driver installed. Reboot required before nvidia-smi works."
+      elif command -v dnf >/dev/null 2>&1; then
+        echo "[1/5] NVIDIA GPU detected on Fedora/RHEL without working nvidia-smi."
+        echo "  Install RPM Fusion NVIDIA drivers (e.g., 'sudo dnf install akmod-nvidia xorg-x11-drv-nvidia-cuda') and reboot, or re-run with --skip-drivers."
+      else
+        echo "[1/5] NVIDIA GPU detected, but automatic driver install is only supported on Ubuntu/Debian. Continuing..."
+      fi
     else
       echo "[1/5] No NVIDIA GPU detected; continuing in CPU mode."
     fi
@@ -388,14 +395,20 @@ setup_host() {
   echo "[2/5] Checking Docker..."
   if command -v docker >/dev/null 2>&1; then
     echo "  Docker already installed."
-  else
-    echo "  Installing Docker..."
+  elif command -v apt-get >/dev/null 2>&1; then
+    echo "  Installing Docker (Ubuntu/Debian)..."
     apt-get update -qq
     apt-get install -y -qq docker.io
+  elif command -v dnf >/dev/null 2>&1; then
+    echo "  Installing Docker / Moby Engine (Fedora/RHEL)..."
+    dnf install -y moby-engine
+  else
+    echo "Error: Docker is not installed and neither apt-get nor dnf was found." >&2
+    exit 1
   fi
   systemctl enable --now docker
-  local target_user="${SUDO_USER:-ubuntu}"
-  if id "$target_user" >/dev/null 2>&1; then
+  local target_user="${SUDO_USER:-${USER:-ubuntu}}"
+  if id "$target_user" >/dev/null 2>&1 && getent group docker >/dev/null 2>&1; then
     usermod -aG docker "$target_user"
   fi
   echo "  Docker is running."
