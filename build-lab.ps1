@@ -1,12 +1,15 @@
 <#
 .SYNOPSIS
-    Configure a Windows lab host with the same bootstrap as Terraform user_data.
+    Configure a Windows lab host for either a Local machine/VM or an AWS EC2 instance.
 
 .DESCRIPTION
     Standalone host configuration for Uncensored AI for Offensive Security.
-    Use on an existing Windows machine (local VM, bare metal, or EC2 you set up
-    yourself) when you do not need the full AWS Terraform deploy, or to re-run
-    bootstrap steps manually.
+    Supports two modes:
+    - Local : Configures a local Windows VM or bare-metal host (restricts firewall
+              rules to Domain and Private profiles by default).
+    - AWS   : Configures an AWS EC2 Windows instance (same bootstrap as Terraform
+              user_data; allows Domain/Private/Public firewall profiles since AWS
+              Security Groups enforce the perimeter, and logs EC2 IMDSv2 metadata).
 
     Phases:
     1. Set Administrator + local admin user passwords
@@ -15,6 +18,10 @@
     4. Optional computer rename
 
     Tested on Windows Server 2025. Requires Run as Administrator.
+
+.PARAMETER Mode
+    Deployment target: 'Local' or 'AWS'. If omitted in an interactive console,
+    the script prompts you to choose.
 
 .PARAMETER AdminUserName
     Local admin user to create or update (default: Admin).
@@ -32,16 +39,19 @@
     Do not rename the computer.
 
 .EXAMPLE
-    .\build-lab.ps1 -AdminPassword 'YourSecurePassword!'
+    .\build-lab.ps1 -Mode Local -AdminPassword 'YourSecurePassword!'
 
 .EXAMPLE
-    .\build-lab.ps1 -AdminPassword 'YourSecurePassword!' -SkipRename
+    .\build-lab.ps1 -Mode AWS -AdminPassword 'YourSecurePassword!' -SkipRename
 
 .EXAMPLE
-    .\build-lab.ps1 -AdminUserName Admin -AdminPassword 'YourSecurePassword!' -WindowsHostname UAI-OffSec
+    .\build-lab.ps1 -Mode AWS -AdminUserName Admin -AdminPassword 'YourSecurePassword!' -WindowsHostname UAI-OffSec
 #>
 [CmdletBinding()]
 param(
+    [ValidateSet('Local', 'AWS')]
+    [string]$Mode,
+
     [string]$AdminUserName = 'Admin',
 
     [Parameter(Mandatory = $true)]
@@ -64,89 +74,127 @@ function Assert-Administrator {
     }
 }
 
+function Select-DeploymentMode {
+    Write-Output '================================================'
+    Write-Output '  Windows Lab Host Configuration'
+    Write-Output '================================================'
+    Write-Output 'Select deployment target:'
+    Write-Output '  1) Local - Local VM or bare-metal host (Domain & Private firewall profiles)'
+    Write-Output '  2) AWS   - AWS EC2 Windows instance (All firewall profiles + IMDSv2 metadata)'
+    $choice = Read-Host 'Enter choice [1-2] (default: 1)'
+    switch ($choice) {
+        ''      { return 'Local' }
+        '1'     { return 'Local' }
+        'local' { return 'Local' }
+        '2'     { return 'AWS' }
+        'aws'   { return 'AWS' }
+        default { throw "Invalid mode selection '$choice'. Choose 1 (Local) or 2 (AWS)." }
+    }
+}
+
+function Get-Ec2Metadata {
+    try {
+        $token = Invoke-RestMethod -Uri 'http://169.254.169.254/latest/api/token' `
+            -Method PUT `
+            -Headers @{ 'X-aws-ec2-metadata-token-ttl-seconds' = '60' } `
+            -TimeoutSec 2
+        $headers = @{ 'X-aws-ec2-metadata-token' = $token }
+        $instanceId = Invoke-RestMethod -Uri 'http://169.254.169.254/latest/meta-data/instance-id' `
+            -Headers $headers -TimeoutSec 2
+        $publicIp = $null
+        try {
+            $publicIp = Invoke-RestMethod -Uri 'http://169.254.169.254/latest/meta-data/public-ipv4' `
+                -Headers $headers -TimeoutSec 2
+        }
+        catch {
+            $publicIp = '<none>'
+        }
+        return [PSCustomObject]@{
+            InstanceId = $instanceId
+            PublicIp   = $publicIp
+        }
+    }
+    catch {
+        return $null
+    }
+}
+
 function Set-SshFirewallRules {
-    Write-Output 'Configuring Windows Firewall for SSH (TCP 22) on all profiles...'
+    param(
+        [string]$RulePrefix,
+        [string[]]$Profiles
+    )
+    $ruleName = "$RulePrefix-Inbound-SSH-22"
+    Write-Output "Configuring Windows Firewall for SSH (TCP 22) on profiles: $($Profiles -join ', ')..."
     Set-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -Enabled True -Action Allow `
-        -Profile Domain, Private, Public -ErrorAction SilentlyContinue
-    if (-not (Get-NetFirewallRule -Name 'Terraform-Inbound-SSH-22' -ErrorAction SilentlyContinue)) {
-        New-NetFirewallRule -Name 'Terraform-Inbound-SSH-22' -DisplayName 'Terraform inbound SSH' `
+        -Profile $Profiles -ErrorAction SilentlyContinue
+    if (-not (Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue)) {
+        New-NetFirewallRule -Name $ruleName -DisplayName "$RulePrefix inbound SSH" `
             -Direction Inbound -Protocol TCP -LocalPort 22 -Action Allow -Enabled True `
-            -Profile Domain, Private, Public -ErrorAction SilentlyContinue
+            -Profile $Profiles -ErrorAction SilentlyContinue | Out-Null
     }
     else {
-        Set-NetFirewallRule -Name 'Terraform-Inbound-SSH-22' -Enabled True -Action Allow `
-            -Profile Domain, Private, Public -ErrorAction SilentlyContinue
+        Set-NetFirewallRule -Name $ruleName -Enabled True -Action Allow `
+            -Profile $Profiles -ErrorAction SilentlyContinue
     }
 }
 
 function Set-RdpFirewallRules {
-    Write-Output 'Configuring Windows Firewall for RDP (TCP 3389) on all profiles...'
+    param(
+        [string]$RulePrefix,
+        [string[]]$Profiles
+    )
+    $ruleName = "$RulePrefix-Inbound-RDP-3389"
+    Write-Output "Configuring Windows Firewall for RDP (TCP 3389) on profiles: $($Profiles -join ', ')..."
     Get-NetFirewallRule -ErrorAction SilentlyContinue |
         Where-Object { $_.DisplayGroup -eq 'Remote Desktop' -and $_.Direction -eq 'Inbound' } |
         Enable-NetFirewallRule
-    if (-not (Get-NetFirewallRule -Name 'Terraform-Inbound-RDP-3389' -ErrorAction SilentlyContinue)) {
-        New-NetFirewallRule -Name 'Terraform-Inbound-RDP-3389' `
-            -DisplayName 'Terraform inbound RDP' `
+    if (-not (Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue)) {
+        New-NetFirewallRule -Name $ruleName `
+            -DisplayName "$RulePrefix inbound RDP" `
             -Direction Inbound -Protocol TCP -LocalPort 3389 `
             -Action Allow -Enabled True `
-            -Profile @('Domain', 'Private', 'Public')
+            -Profile $Profiles | Out-Null
     }
     else {
-        Set-NetFirewallRule -Name 'Terraform-Inbound-RDP-3389' -Enabled True -Action Allow `
-            -Profile Domain, Private, Public -ErrorAction SilentlyContinue
+        Set-NetFirewallRule -Name $ruleName -Enabled True -Action Allow `
+            -Profile $Profiles -ErrorAction SilentlyContinue
     }
 }
 
 function Set-AppFirewallRules {
-    Write-Output 'Configuring Windows Firewall for application traffic (TCP 8080) on all profiles...'
-    if (-not (Get-NetFirewallRule -Name 'Terraform-Inbound-TCP-8080' -ErrorAction SilentlyContinue)) {
-        New-NetFirewallRule -Name 'Terraform-Inbound-TCP-8080' -DisplayName 'Terraform inbound TCP 8080' `
+    param(
+        [string]$RulePrefix,
+        [string[]]$Profiles
+    )
+    $ruleName = "$RulePrefix-Inbound-TCP-8080"
+    Write-Output "Configuring Windows Firewall for application traffic (TCP 8080) on profiles: $($Profiles -join ', ')..."
+    if (-not (Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue)) {
+        New-NetFirewallRule -Name $ruleName -DisplayName "$RulePrefix inbound TCP 8080" `
             -Direction Inbound -Protocol TCP -LocalPort 8080 -Action Allow -Enabled True `
-            -Profile Domain, Private, Public -ErrorAction SilentlyContinue
+            -Profile $Profiles -ErrorAction SilentlyContinue | Out-Null
     }
     else {
-        Set-NetFirewallRule -Name 'Terraform-Inbound-TCP-8080' -Enabled True -Action Allow `
-            -Profile Domain, Private, Public -ErrorAction SilentlyContinue
+        Set-NetFirewallRule -Name $ruleName -Enabled True -Action Allow `
+            -Profile $Profiles -ErrorAction SilentlyContinue
     }
 }
 
-function Confirm-RdpFirewallRules {
-    $rule = Get-NetFirewallRule -Name 'Terraform-Inbound-RDP-3389' -ErrorAction Stop
+function Confirm-FirewallRule {
+    param(
+        [string]$RuleName,
+        [int]$Port
+    )
+    $rule = Get-NetFirewallRule -Name $RuleName -ErrorAction Stop
     if ($rule.Enabled -ne 'True') {
-        throw 'Terraform-Inbound-RDP-3389 exists but is not enabled.'
+        throw "$RuleName exists but is not enabled."
     }
     $portOk = Get-NetFirewallPortFilter -AssociatedNetFirewallRule $rule |
-        Where-Object { $_.Protocol -eq 'TCP' -and $_.LocalPort -eq 3389 }
+        Where-Object { $_.Protocol -eq 'TCP' -and $_.LocalPort -eq $Port }
     if (-not $portOk) {
-        throw 'Terraform-Inbound-RDP-3389 is not configured for TCP port 3389.'
+        throw "$RuleName is not configured for TCP port $Port."
     }
-    Write-Output 'CONFIRMED: Terraform-Inbound-RDP-3389 allows inbound TCP 3389 on all profiles.'
-}
-
-function Confirm-SshFirewallRules {
-    $rule = Get-NetFirewallRule -Name 'Terraform-Inbound-SSH-22' -ErrorAction Stop
-    if ($rule.Enabled -ne 'True') {
-        throw 'Terraform-Inbound-SSH-22 exists but is not enabled.'
-    }
-    $portOk = Get-NetFirewallPortFilter -AssociatedNetFirewallRule $rule |
-        Where-Object { $_.Protocol -eq 'TCP' -and $_.LocalPort -eq 22 }
-    if (-not $portOk) {
-        throw 'Terraform-Inbound-SSH-22 is not configured for TCP port 22.'
-    }
-    Write-Output 'CONFIRMED: Terraform-Inbound-SSH-22 allows inbound TCP 22 on all profiles.'
-}
-
-function Confirm-AppFirewallRules {
-    $rule = Get-NetFirewallRule -Name 'Terraform-Inbound-TCP-8080' -ErrorAction Stop
-    if ($rule.Enabled -ne 'True') {
-        throw 'Terraform-Inbound-TCP-8080 exists but is not enabled.'
-    }
-    $portOk = Get-NetFirewallPortFilter -AssociatedNetFirewallRule $rule |
-        Where-Object { $_.Protocol -eq 'TCP' -and $_.LocalPort -eq 8080 }
-    if (-not $portOk) {
-        throw 'Terraform-Inbound-TCP-8080 is not configured for TCP port 8080.'
-    }
-    Write-Output 'CONFIRMED: Terraform-Inbound-TCP-8080 allows inbound TCP 8080 on all profiles.'
+    Write-Output "CONFIRMED: $RuleName allows inbound TCP $Port."
 }
 
 function Confirm-LocalAccountsConfigured {
@@ -166,6 +214,10 @@ function Confirm-LocalAccountsConfigured {
 }
 
 function Install-OpenSshServer {
+    param(
+        [string]$RulePrefix,
+        [string[]]$Profiles
+    )
     Write-Output '=== Installing and configuring OpenSSH Server ==='
     $sshCapability = Get-WindowsCapability -Online |
         Where-Object { $_.Name -like 'OpenSSH.Server*' } |
@@ -212,7 +264,7 @@ function Install-OpenSshServer {
         Write-Warning "sshd_config not found yet at $sshdConfig ; skipping password-auth patch."
     }
 
-    Set-SshFirewallRules
+    Set-SshFirewallRules -RulePrefix $RulePrefix -Profiles $Profiles
 
     New-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' `
         -Name DefaultShell `
@@ -230,6 +282,15 @@ function Install-OpenSshServer {
 
 Assert-Administrator
 
+if ([string]::IsNullOrWhiteSpace($Mode)) {
+    if ([Environment]::UserInteractive) {
+        $Mode = Select-DeploymentMode
+    }
+    else {
+        $Mode = 'Local'
+    }
+}
+
 if ([string]::IsNullOrWhiteSpace($AdminPassword)) {
     throw 'AdminPassword cannot be empty.'
 }
@@ -238,9 +299,29 @@ if ($WindowsHostname.Length -gt 15) {
     throw "WindowsHostname '$WindowsHostname' exceeds the 15-character NetBIOS limit."
 }
 
+if ($Mode -eq 'AWS') {
+    $rulePrefix = 'Terraform'
+    $firewallProfiles = @('Domain', 'Private', 'Public')
+}
+else {
+    $rulePrefix = 'OffSecLab'
+    $firewallProfiles = @('Domain', 'Private')
+}
+
 Start-Transcript -Path $LogPath -Append
 
 try {
+    Write-Output "========== Deployment Mode: $Mode =========="
+    if ($Mode -eq 'AWS') {
+        $ec2 = Get-Ec2Metadata
+        if ($ec2) {
+            Write-Output "AWS EC2 Metadata: InstanceId=$($ec2.InstanceId), PublicIP=$($ec2.PublicIp)"
+        }
+        else {
+            Write-Warning 'AWS mode selected, but EC2 IMDSv2 metadata was not reachable.'
+        }
+    }
+
     Write-Output '========== Phase 1: Set local account passwords =========='
     $securePassword = ConvertTo-SecureString $AdminPassword -AsPlainText -Force
 
@@ -270,17 +351,17 @@ try {
     Confirm-LocalAccountsConfigured -UserName $AdminUserName
 
     Write-Output '========== Phase 2: Firewall rules =========='
-    Set-RdpFirewallRules
-    Set-SshFirewallRules
-    Set-AppFirewallRules
-    Confirm-RdpFirewallRules
-    Confirm-SshFirewallRules
-    Confirm-AppFirewallRules
+    Set-RdpFirewallRules -RulePrefix $rulePrefix -Profiles $firewallProfiles
+    Set-SshFirewallRules -RulePrefix $rulePrefix -Profiles $firewallProfiles
+    Set-AppFirewallRules -RulePrefix $rulePrefix -Profiles $firewallProfiles
+    Confirm-FirewallRule -RuleName "$rulePrefix-Inbound-RDP-3389" -Port 3389
+    Confirm-FirewallRule -RuleName "$rulePrefix-Inbound-SSH-22" -Port 22
+    Confirm-FirewallRule -RuleName "$rulePrefix-Inbound-TCP-8080" -Port 8080
 
     Write-Output '========== Phase 3: OpenSSH Server =========='
-    Install-OpenSshServer
-    Set-SshFirewallRules
-    Confirm-SshFirewallRules
+    Install-OpenSshServer -RulePrefix $rulePrefix -Profiles $firewallProfiles
+    Set-SshFirewallRules -RulePrefix $rulePrefix -Profiles $firewallProfiles
+    Confirm-FirewallRule -RuleName "$rulePrefix-Inbound-SSH-22" -Port 22
 
     Write-Output '========== Phase 4: Computer rename =========='
     if ($SkipRename) {
@@ -294,7 +375,7 @@ try {
         Write-Output "Computer name already $WindowsHostname; skipping rename."
     }
 
-    Write-Output 'Bootstrap complete.'
+    Write-Output "Bootstrap complete (Mode: $Mode)."
     Write-Output "Log file: $LogPath"
 }
 catch {
